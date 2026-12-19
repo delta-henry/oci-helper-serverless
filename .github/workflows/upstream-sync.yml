@@ -9,6 +9,10 @@ on:
     - cron: '0 18 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
 jobs:
   sync_latest_from_upstream:
     name: Sync latest upstream source
@@ -19,35 +23,225 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Sync upstream snapshot and preserve production D1 binding
+      - name: Sync upstream snapshot by content and validate before commit
         shell: bash
+        env:
+          UPSTREAM_SOURCE: https://github.com/Yohann0617/oci-helper-serverless-cf.git
+          UPSTREAM_BRANCH: main
+          UPSTREAM_DIR: /tmp/upstream
         run: |
           set -euo pipefail
 
-          production_d1_id="$(awk -F '\"' '/^[[:space:]]*database_id[[:space:]]*=/{print $2; exit}' wrangler.toml)"
-          test -n "$production_d1_id"
+          BASE_SHA="$(git rev-parse HEAD)"
+          UPSTREAM_SOURCE="${UPSTREAM_SOURCE:-https://github.com/Yohann0617/oci-helper-serverless-cf.git}"
+          UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-main}"
+          UPSTREAM_DIR="${UPSTREAM_DIR:-/tmp/upstream}"
 
-          rm -rf /tmp/upstream
-          git clone --depth=1 --branch main https://github.com/Yohann0617/oci-helper-serverless-cf.git /tmp/upstream
-          rsync -a --delete --exclude='.git/' --exclude='.github/workflows/' /tmp/upstream/ ./
+          rm -rf "${UPSTREAM_DIR}"
+          git clone --quiet --depth=1 --branch "${UPSTREAM_BRANCH}" "${UPSTREAM_SOURCE}" "${UPSTREAM_DIR}"
 
-          python3 - "$production_d1_id" <<'PY'
+          python3 - <<'PY'
+          import copy
+          import hashlib
+          import json
+          import os
           import pathlib
           import re
           import sys
+          import tomllib
 
-          path = pathlib.Path('wrangler.toml')
-          text = path.read_text()
-          d1_id = sys.argv[1]
-          updated, count = re.subn(
-              r'(?m)^(\s*database_id\s*=\s*["\']).*?(["\'])\s*$',
-              rf'\g<1>{d1_id}\g<2>',
-              text,
-              count=1,
+          TARGET = pathlib.Path.cwd()
+          UPSTREAM = pathlib.Path(os.environ.get("UPSTREAM_DIR", "/tmp/upstream"))
+          PROTECTED_KEYS = (
+              "main", "assets", "d1_databases", "durable_objects", "exports", "triggers",
+              "kv_namespaces", "r2_buckets", "services", "queues", "hyperdrive", "vectorize",
+              "ai", "browser", "analytics_engine_datasets", "mtls_certificates", "send_email",
+              "vars", "routes", "route", "workers_dev", "tail_consumers", "unsafe",
+              "secrets_store_secrets",
           )
-          if count != 1:
-              raise SystemExit('production D1 database_id was not found after upstream sync')
-          path.write_text(updated)
+          D1_HEADER = re.compile(r"^\s*\[\[\s*d1_databases\s*\]\]\s*(?:#.*)?$")
+          TABLE_HEADER = re.compile(r"^\s*\[")
+          BINDING_DB = re.compile(r'^\s*binding\s*=\s*"DB"\s*(?:#.*)?$')
+          DATABASE_ID_LINE = re.compile(r'^([ \t]*database_id[ \t]*=[ \t]*)"([^"]*)"([ \t]*(?:#[^\r\n]*)?)(\r?\n)?$')
+          MASK_LINE = re.compile(r'(?m)^([ \t]*database_id[ \t]*=[ \t]*)"[^"]*"')
+
+
+          def fail(message):
+              print("ERROR: " + message, file=sys.stderr)
+              sys.exit(1)
+
+
+          def ignored(rel):
+              return rel.parts[:1] == (".git",) or rel.parts[:2] == (".github", "workflows")
+
+
+          def tree_files(root):
+              files = {}
+              for path in sorted(root.rglob("*")):
+                  if path.is_symlink():
+                      fail("unexpected symlink in synced tree; refusing to continue")
+                  if path.is_file():
+                      rel = path.relative_to(root)
+                      if not ignored(rel):
+                          files[rel.as_posix()] = path
+              return files
+
+
+          def digest(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as handle:
+                  for chunk in iter(lambda: handle.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+
+          def parse_toml(text, label):
+              try:
+                  return tomllib.loads(text)
+              except Exception:
+                  fail("invalid TOML in wrangler.toml after " + label)
+
+
+          def production_d1_id(data):
+              entries = data.get("d1_databases")
+              if not isinstance(entries, list) or len(entries) != 1:
+                  fail("production wrangler.toml must contain exactly one d1_databases entry")
+              entry = entries[0]
+              if not isinstance(entry, dict) or entry.get("binding") != "DB":
+                  fail("production D1 binding must be named DB")
+              db_id = entry.get("database_id")
+              if not isinstance(db_id, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", db_id):
+                  fail("production D1 database_id is missing or malformed")
+              return db_id
+
+
+          def restore_database_id(text, prod_id):
+              lines = text.splitlines(keepends=True)
+              starts = [i for i, line in enumerate(lines) if D1_HEADER.match(line.rstrip("\r\n"))]
+              target_span = None
+              for start in starts:
+                  end = len(lines)
+                  for j in range(start + 1, len(lines)):
+                      if TABLE_HEADER.match(lines[j]):
+                          end = j
+                          break
+                  if any(BINDING_DB.match(lines[j].rstrip("\r\n")) for j in range(start + 1, end)):
+                      if target_span is not None:
+                          fail("upstream wrangler.toml declares binding DB more than once")
+                      target_span = (start, end)
+              if target_span is None:
+                  fail("upstream wrangler.toml has no d1_databases entry with binding DB")
+              start, end = target_span
+              replaced = 0
+              for j in range(start + 1, end):
+                  match = DATABASE_ID_LINE.match(lines[j])
+                  if match:
+                      replaced += 1
+                      lines[j] = (match.group(1) + '"' + prod_id + '"' +
+                                  (match.group(3) or "") + (match.group(4) or ""))
+              if replaced != 1:
+                  fail("upstream wrangler.toml must have exactly one double-quoted database_id in binding DB")
+              return "".join(lines)
+
+
+          def masked(data):
+              clone = copy.deepcopy(data)
+              for entry in clone.get("d1_databases") or []:
+                  if isinstance(entry, dict) and "database_id" in entry:
+                      entry["database_id"] = "<MASK>"
+              return {key: clone.get(key) for key in PROTECTED_KEYS if key in clone}
+
+
+          def sync_by_content():
+              upstream_files = tree_files(UPSTREAM)
+              target_files = tree_files(TARGET)
+              changed = 0
+              for rel, src in upstream_files.items():
+                  dst = TARGET / rel
+                  if not dst.exists() or digest(dst) != digest(src):
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      dst.write_bytes(src.read_bytes())
+                      os.chmod(dst, src.stat().st_mode & 0o777)
+                      changed += 1
+              for rel in sorted(set(target_files) - set(upstream_files)):
+                  (TARGET / rel).unlink()
+                  changed += 1
+              print("Content sync updated " + str(changed) + " file(s).")
+
+
+          prod_wrangler_path = TARGET / "wrangler.toml"
+          if not prod_wrangler_path.is_file():
+              fail("target wrangler.toml is missing")
+          prod_text = prod_wrangler_path.read_text(encoding="utf-8")
+          prod_data = parse_toml(prod_text, "production read")
+          prod_id = production_d1_id(prod_data)
+
+          upstream_wrangler_path = UPSTREAM / "wrangler.toml"
+          if not upstream_wrangler_path.is_file():
+              fail("upstream wrangler.toml is missing")
+          upstream_wrangler_text = upstream_wrangler_path.read_text(encoding="utf-8")
+          upstream_wrangler_data = parse_toml(upstream_wrangler_text, "upstream read")
+
+          sync_by_content()
+
+          synced_text = prod_wrangler_path.read_text(encoding="utf-8")
+          final_text = restore_database_id(synced_text, prod_id)
+          prod_wrangler_path.write_text(final_text, encoding="utf-8")
+          final_data = parse_toml(final_text, "D1 restore")
+
+          expected = copy.deepcopy(upstream_wrangler_data)
+          if not isinstance(expected.get("d1_databases"), list) or len(expected["d1_databases"]) != 1:
+              fail("upstream wrangler.toml must contain exactly one d1_databases entry")
+          expected["d1_databases"][0]["database_id"] = prod_id
+          if final_data != expected:
+              fail("wrangler.toml differs from upstream beyond the preserved production database_id")
+          if masked(prod_data) != masked(final_data):
+              fail("production bindings or triggers would change during upstream sync")
+
+          upstream_files = tree_files(UPSTREAM)
+          target_files = tree_files(TARGET)
+          if set(upstream_files) != set(target_files):
+              fail("file list differs from upstream after sync")
+          for rel, src in upstream_files.items():
+              if rel == "wrangler.toml":
+                  if MASK_LINE.sub(r'\1"<MASK>"', upstream_wrangler_text) != MASK_LINE.sub(r'\1"<MASK>"', final_text):
+                      fail("wrangler.toml formatting differs from upstream after D1 restore")
+              elif digest(TARGET / rel) != digest(src):
+                  fail("leftover upstream difference in " + rel)
+
+          index_html_path = TARGET / "web-dist" / "index.html"
+          if not index_html_path.is_file():
+              fail("web-dist/index.html is missing")
+          index_html = index_html_path.read_text(encoding="utf-8")
+          refs = sorted(set(re.findall(r'(?:src|href)="(/assets/[^"]+)"', index_html)))
+          if not refs:
+              fail("web-dist/index.html references no assets")
+          if not any(ref.endswith(".js") for ref in refs) or not any(ref.endswith(".css") for ref in refs):
+              fail("web-dist/index.html must reference a JS and a CSS asset")
+          web_dist_root = (TARGET / "web-dist").resolve()
+          for ref in refs:
+              asset_path = (web_dist_root / ref.lstrip("/")).resolve()
+              if not str(asset_path).startswith(str(web_dist_root) + os.sep):
+                  fail("asset reference escapes web-dist: " + ref)
+              if not asset_path.is_file() or asset_path.stat().st_size == 0:
+                  fail("web-dist/index.html references a missing asset: " + ref)
+
+          version_path = TARGET / "version.json"
+          dist_path = TARGET / "dist" / "index.js"
+          if not version_path.is_file() or not dist_path.is_file():
+              fail("version.json or dist/index.js is missing")
+          try:
+              version_data = json.loads(version_path.read_text(encoding="utf-8"))
+          except Exception:
+              fail("version.json is not valid JSON")
+          version = version_data.get("version")
+          published_at = version_data.get("publishedAt")
+          if not isinstance(version, str) or not version or not isinstance(published_at, str) or not published_at:
+              fail("version.json is missing version or publishedAt")
+          if version.encode("utf-8") not in dist_path.read_bytes():
+              fail("version.json does not match the build id in dist/index.js")
+
+          print("Validation passed: upstream diff, entry assets, version and production bindings are consistent.")
           PY
 
           git config user.name 'github-actions[bot]'
@@ -58,4 +252,9 @@ jobs:
             exit 0
           fi
           git commit -m 'chore: sync upstream source'
+          REMOTE_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+          if [ "${REMOTE_SHA}" != "${BASE_SHA}" ]; then
+            echo 'Remote main changed during sync; refusing to push to avoid overwriting concurrent changes.' >&2
+            exit 1
+          fi
           git push origin HEAD:main
