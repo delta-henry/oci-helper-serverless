@@ -24,7 +24,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          production_d1_id="$(sed -nE 's/^[[:space:]]*database_id[[:space:]]*=[[:space:]]*["'"']([^"'"']+)["'"'].*/\1/p' wrangler.toml | head -n 1)"
+          production_d1_id="$(awk -F '\"' '/^[[:space:]]*database_id[[:space:]]*=/{print $2; exit}' wrangler.toml)"
           test -n "$production_d1_id"
 
           rm -rf /tmp/upstream
