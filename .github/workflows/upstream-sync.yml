@@ -29,7 +29,7 @@ jobs:
 
           rm -rf /tmp/upstream
           git clone --depth=1 --branch main https://github.com/Yohann0617/oci-helper-serverless-cf.git /tmp/upstream
-          rsync -a --delete --exclude='.git/' --exclude='.github/workflows/upstream-sync.yml' /tmp/upstream/ ./
+          rsync -a --delete --exclude='.git/' --exclude='.github/workflows/' /tmp/upstream/ ./
 
           python3 - "$production_d1_id" <<'PY'
           import pathlib
