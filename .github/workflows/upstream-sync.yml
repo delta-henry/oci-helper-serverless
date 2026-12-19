@@ -1,0 +1,61 @@
+name: Upstream Sync
+
+permissions:
+  contents: write
+
+on:
+  schedule:
+    # 每天 UTC 18:00，也就是北京时间 02:00
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+jobs:
+  sync_latest_from_upstream:
+    name: Sync latest upstream source
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Sync upstream snapshot and preserve production D1 binding
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          production_d1_id="$(sed -nE 's/^[[:space:]]*database_id[[:space:]]*=[[:space:]]*["'"']([^"'"']+)["'"'].*/\1/p' wrangler.toml | head -n 1)"
+          test -n "$production_d1_id"
+
+          rm -rf /tmp/upstream
+          git clone --depth=1 --branch main https://github.com/Yohann0617/oci-helper-serverless-cf.git /tmp/upstream
+          rsync -a --delete --exclude='.git/' --exclude='.github/workflows/upstream-sync.yml' /tmp/upstream/ ./
+
+          python3 - "$production_d1_id" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          path = pathlib.Path('wrangler.toml')
+          text = path.read_text()
+          d1_id = sys.argv[1]
+          updated, count = re.subn(
+              r'(?m)^(\s*database_id\s*=\s*["\']).*?(["\'])\s*$',
+              rf'\g<1>{d1_id}\g<2>',
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit('production D1 database_id was not found after upstream sync')
+          path.write_text(updated)
+          PY
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'Already up to date.'
+            exit 0
+          fi
+          git commit -m 'chore: sync upstream source'
+          git push origin HEAD:main
